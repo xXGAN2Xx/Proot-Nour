@@ -24,6 +24,9 @@ REALITY_ONLY=0
 ENABLE_REALITY=0
 REALITY_COUNT=""
 SHARED_SNI=""
+ARG_SERVER_PORT=""
+USED_PANEL_MODE=0
+PANEL_PORTS=()
 ARG_PORTS=()
 ARG_SNIS=()
 
@@ -45,8 +48,29 @@ is_valid_sni() {
     [ -n "$1" ] && echo "$1" | grep -qE '^[a-zA-Z0-9-]+\.[a-zA-Z0-9.-]+$'
 }
 
+parse_port_list() {
+    local raw="$1"
+    local item p
+    local items=()
+    IFS=',' read -ra items <<< "$raw"
+    for item in "${items[@]}"; do
+        p=$(echo "$item" | tr -d '[:space:]')
+        [ -z "$p" ] && continue
+        if ! is_valid_port "$p"; then
+            echo "❌ Invalid panel port: $item (expected port 1-65535)"
+            print_usage
+            exit 1
+        fi
+        PANEL_PORTS+=("$p")
+    done
+}
+
 print_usage() {
     echo "Usage: bash $0                                                   (HTTP only)"
+    echo "       bash $0 -p [port]                                         (HTTP only on specified port)"
+    echo "       bash $0 -ap [p1,p2,...] [-sni domain]                     (Admin panel ports: 1st=HTTP, rest=Reality)"
+    echo "       bash $0 -p [port] -ap [p1,p2,...] [-sni domain]           (HTTP on -p + Reality on panel ports)"
+    echo "       bash $0 -rl -ap [p1,p2,...] [-sni domain]                 (Reality only on all panel ports)"
     echo "       bash $0 [count] [port1 sni1 port2 sni2 ...]               (HTTP + Reality)"
     echo "       bash $0 [count] [shared_sni] [port1 port2 ...]            (HTTP + Reality)"
     echo "       bash $0 [shared_sni]                                      (HTTP + Reality)"
@@ -54,33 +78,166 @@ print_usage() {
     echo "       bash $0 -rl [count] [port1 sni1 port2 sni2 ...]           (Reality only: SERVER_PORT + count)"
     echo "       bash $0 -rl [count] [shared_sni] [port1 port2 ...]        (Reality only: SERVER_PORT + count)"
     echo "       bash $0 -rl [shared_sni] [count]                          (Reality only: SERVER_PORT + count)"
+    echo ""
+    echo "Options:"
+    echo "  -p, --port, --server-port <port>          Set main SERVER_PORT"
+    echo "  -ap, --admin-ports, --panel-ports <ports> Comma or space-separated panel ports"
+    echo "  -sni, --sni <domain>                      Shared Reality SNI (default: playstation.net)"
+    echo "  -rl                                       Reality only mode (no HTTP inbound)"
+    echo "  -h, --help                                Show this help"
+    echo ""
     echo "Examples:"
-    echo "  bash $0"
-    echo "  bash $0 3"
-    echo "  bash $0 3 playstation.net"
+    echo "  bash $0 -p 25563"
+    echo "  bash $0 -ap 25563,25564,25565"
+    echo "  bash $0 -ap 25563 25564 25565 -sni www.microsoft.com"
+    echo "  bash $0 -p 80 -ap 25564,25565 -sni playstation.net"
+    echo "  bash $0 -rl -ap 25563,25564 -sni playstation.net"
     echo "  bash $0 3 25563 playstation.net 8443 www.microsoft.com 2053 www.cloudflare.com"
     echo "  bash $0 3 playstation.net 25563 8443 2053"
-    echo "  bash $0 -rl"
-    echo "  bash $0 -rl 1"
-    echo "  bash $0 -rl 2 25563 playstation.net 8443 www.microsoft.com"
-    echo "  bash $0 -rl 2 playstation.net 25563 8443"
 }
 
 POS_ARGS=()
-for arg in "$@"; do
-    if [ "$arg" = "-rl" ]; then
-        REALITY_ONLY=1
-    else
-        POS_ARGS+=("$arg")
-    fi
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            print_usage
+            exit 0
+            ;;
+        -rl)
+            REALITY_ONLY=1
+            shift
+            ;;
+        -p|--port|--server-port)
+            OPT_NAME="$1"
+            shift
+            if [ "$#" -eq 0 ] || ! is_valid_port "$1"; then
+                echo "❌ Invalid server port for ${OPT_NAME}: ${1:-missing} (expected port 1-65535)"
+                print_usage
+                exit 1
+            fi
+            ARG_SERVER_PORT=$(echo "$1" | tr -d '[:space:]')
+            shift
+            ;;
+        --port=*|--server-port=*)
+            VAL=$(echo "${1#*=}" | tr -d '[:space:]')
+            if ! is_valid_port "$VAL"; then
+                echo "❌ Invalid server port: $VAL (expected port 1-65535)"
+                print_usage
+                exit 1
+            fi
+            ARG_SERVER_PORT="$VAL"
+            shift
+            ;;
+        -ap|--admin-ports|--panel-ports)
+            OPT_NAME="$1"
+            USED_PANEL_MODE=1
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "❌ Missing port(s) after ${OPT_NAME}"
+                print_usage
+                exit 1
+            fi
+            CONSUME_COUNT=0
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    -*) break ;;
+                esac
+                if echo "$1" | tr -d '[:space:]' | grep -qE '^[0-9]+(,[0-9]+)*$'; then
+                    parse_port_list "$1"
+                    CONSUME_COUNT=$((CONSUME_COUNT + 1))
+                    shift
+                else
+                    if [ "$CONSUME_COUNT" -eq 0 ]; then
+                        echo "❌ Invalid port(s) for ${OPT_NAME}: $1"
+                        print_usage
+                        exit 1
+                    fi
+                    break
+                fi
+            done
+            ;;
+        --panel-ports=*|--admin-ports=*)
+            USED_PANEL_MODE=1
+            VAL="${1#*=}"
+            if [ -z "$VAL" ]; then
+                echo "❌ Missing port(s) in $1"
+                print_usage
+                exit 1
+            fi
+            parse_port_list "$VAL"
+            shift
+            ;;
+        -sni|--sni)
+            OPT_NAME="$1"
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "❌ Missing SNI after ${OPT_NAME}"
+                print_usage
+                exit 1
+            fi
+            CLEAN_SNI_ARG=$(clean_sni "$1")
+            if ! is_valid_sni "$CLEAN_SNI_ARG"; then
+                echo "❌ Invalid SNI domain: $1"
+                print_usage
+                exit 1
+            fi
+            SHARED_SNI="$CLEAN_SNI_ARG"
+            shift
+            ;;
+        --sni=*)
+            CLEAN_SNI_ARG=$(clean_sni "${1#*=}")
+            if ! is_valid_sni "$CLEAN_SNI_ARG"; then
+                echo "❌ Invalid SNI domain: ${1#*=}"
+                print_usage
+                exit 1
+            fi
+            SHARED_SNI="$CLEAN_SNI_ARG"
+            shift
+            ;;
+        -*)
+            echo "❌ Unknown option: $1"
+            print_usage
+            exit 1
+            ;;
+        *)
+            POS_ARGS+=("$1")
+            shift
+            ;;
+    esac
 done
+
 if [ "${#POS_ARGS[@]}" -gt 0 ]; then
     set -- "${POS_ARGS[@]}"
 else
     set --
 fi
 
-if [ "$REALITY_ONLY" -eq 1 ] || [ "$#" -ge 1 ]; then
+if [ -n "$ARG_SERVER_PORT" ]; then
+    SERVER_PORT="$ARG_SERVER_PORT"
+elif [ -z "${SERVER_PORT:-}" ] && [ "${#PANEL_PORTS[@]}" -gt 0 ]; then
+    SERVER_PORT="${PANEL_PORTS[0]}"
+fi
+
+EXTRA_PANEL_PORTS=()
+if [ "${#PANEL_PORTS[@]}" -gt 0 ]; then
+    for p in "${PANEL_PORTS[@]}"; do
+        if [ -n "${SERVER_PORT:-}" ] && [ "$p" = "$SERVER_PORT" ]; then
+            continue
+        fi
+        DUP_P=0
+        for ep in "${EXTRA_PANEL_PORTS[@]}"; do
+            if [ "$p" = "$ep" ]; then
+                DUP_P=1
+                break
+            fi
+        done
+        if [ "$DUP_P" -eq 0 ]; then
+            EXTRA_PANEL_PORTS+=("$p")
+        fi
+    done
+fi
+
+if [ "$REALITY_ONLY" -eq 1 ] || [ "$#" -ge 1 ] || [ "${#EXTRA_PANEL_PORTS[@]}" -ge 1 ]; then
     ENABLE_REALITY=1
 fi
 
@@ -166,6 +323,18 @@ elif [ "$#" -ge 2 ]; then
             done
         fi
     fi
+fi
+
+if [ "${#EXTRA_PANEL_PORTS[@]}" -ge 1 ]; then
+    if [ -n "$REALITY_COUNT" ]; then
+        echo "❌ Cannot combine positional Reality count ($REALITY_COUNT) with extra -ap/--panel-ports (${EXTRA_PANEL_PORTS[*]})."
+        print_usage
+        exit 1
+    fi
+    REALITY_COUNT="${#EXTRA_PANEL_PORTS[@]}"
+    for (( idx=0; idx<${#EXTRA_PANEL_PORTS[@]}; idx++ )); do
+        ARG_PORTS[$((idx + 1))]="${EXTRA_PANEL_PORTS[$idx]}"
+    done
 fi
 
 DEFAULT_SNI="playstation.net"
@@ -425,6 +594,8 @@ if [ "$ENABLE_REALITY" -eq 1 ]; then
             R_SNI="${ARG_SNIS[$i]}"
         elif [ -n "$SHARED_SNI" ]; then
             R_SNI="$SHARED_SNI"
+        elif [ "$USED_PANEL_MODE" -eq 1 ] || [ ! -t 0 ]; then
+            R_SNI="$DEFAULT_SNI"
         else
             while true; do
                 read -rp "Reality #$i SNI (e.g. playstation.net) [playstation.net]: " R_SNI
@@ -594,6 +765,10 @@ EOF
 echo "Generating proxy script..."
 generate_nrnet "$NRNET_SCRIPT"
 chmod +x "$NRNET_SCRIPT"
+
+if [ "$#" -gt 0 ]; then
+    exec bash "$NRNET_SCRIPT" "$@"
+fi
 
 echo " ╔══════════════════════════════════════════╗"
 echo " ║            ✅ SETUP COMPLETE             ║"
