@@ -5,7 +5,7 @@ NRNET_SCRIPT="${SCRIPT_DIR}/nrnet.sh"
 
 DEP_LOCK_FILE="/etc/os_deps_installed"
 
-if [ ! -f "$DEP_LOCK_FILE" ] || ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+if [ ! -f "$DEP_LOCK_FILE" ]; then
     echo "--- First Time Setup: Updating & Installing Dependencies ---"
     apt-get update -y
     apt-get install -y curl wget sudo nano tmate python3-minimal ca-certificates unzip tar
@@ -22,17 +22,10 @@ generate_nrnet() {
 
 REALITY_ONLY=0
 ENABLE_REALITY=0
-RECONFIG=0
 REALITY_COUNT=""
 SHARED_SNI=""
 ARG_PORTS=()
 ARG_SNIS=()
-
-SB_BIN="/usr/local/bin/sing-box"
-CONFIG_DIR="/usr/local/etc/sing-box"
-CONFIG_PATH="${CONFIG_DIR}/config.json"
-STATE_FILE="${CONFIG_DIR}/nrnet.conf"
-LOG_FILE="/tmp/sing-box.log"
 
 clean_sni() {
     echo "$1" | tr -d '[:space:]' | sed -E 's#^[Hh][Tt][Tt][Pp][Ss]?://##; s#/.*$##; s#:[0-9]+$##'
@@ -53,8 +46,7 @@ is_valid_sni() {
 }
 
 print_usage() {
-    echo "Usage: bash $0                                                   (Auto-apply saved / HTTP only)"
-    echo "       bash $0 --reconfig                                        (Reconfigure interactively)"
+    echo "Usage: bash $0                                                   (HTTP only)"
     echo "       bash $0 [count] [port1 sni1 port2 sni2 ...]               (HTTP + Reality)"
     echo "       bash $0 [count] [shared_sni] [port1 port2 ...]            (HTTP + Reality)"
     echo "       bash $0 [shared_sni]                                      (HTTP + Reality)"
@@ -64,7 +56,6 @@ print_usage() {
     echo "       bash $0 -rl [shared_sni] [count]                          (Reality only: SERVER_PORT + count)"
     echo "Examples:"
     echo "  bash $0"
-    echo "  bash $0 --reconfig"
     echo "  bash $0 3"
     echo "  bash $0 3 playstation.net"
     echo "  bash $0 3 25563 playstation.net 8443 www.microsoft.com 2053 www.cloudflare.com"
@@ -79,11 +70,6 @@ POS_ARGS=()
 for arg in "$@"; do
     if [ "$arg" = "-rl" ]; then
         REALITY_ONLY=1
-    elif [ "$arg" = "--reconfig" ] || [ "$arg" = "-r" ]; then
-        RECONFIG=1
-    elif [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
-        print_usage
-        exit 0
     else
         POS_ARGS+=("$arg")
     fi
@@ -189,109 +175,16 @@ CLIENT_UUID="34452b02-3c1f-50ed-8bf0-1d840deafd4e"
 REALITY_PRIV_KEY="WFa3zcWPgdE9t8GvtHg1gKgRdksCs4s9CBjLSfrgEEs"
 REALITY_PUB_KEY="BKquXLXaybmPYfJjwdcAZU8dEIl95jLQ2NbdcKlBH1A"
 
-# Static Gaming-Optimized VLESS Encryption X25519 keypair (native + 0rtt/600s + minimal 35B padding)
+# Static Gaming-Optimized VLESS Encryption X25519 keypair (native + 0rtt/600s + minimal 35B padding, 0ms extra delay)
 VLESS_DECRYPT="mlkem768x25519plus.native.600s.100-35-35.2KYvaO00lr-QQQjfLG914DWKQYEpjPnNKtqvPusjSko"
 VLESS_ENCRYPT="mlkem768x25519plus.native.0rtt.100-35-35.0-6LfHQ66UdK4ufD82XAaDPTVhBrN3jwmW1tn2Tp-yQ"
-
-mkdir -p "$CONFIG_DIR" /usr/local/bin
-
-# Ensure TMPDIR exists (fixes mktemp failure in containers)
-if [ -n "${TMPDIR:-}" ]; then
-    mkdir -p "$TMPDIR" 2>/dev/null || export TMPDIR="/tmp"
-else
-    export TMPDIR="/tmp"
-fi
-mkdir -p "$TMPDIR"
-
-# --- Auto-check & Install/Update sing-box-extended ---
-ARCH_RAW=$(uname -m)
-case "$ARCH_RAW" in
-    x86_64|amd64) SB_ARCH="amd64" ;;
-    aarch64|arm64) SB_ARCH="arm64" ;;
-    armv7l|armv7) SB_ARCH="armv7" ;;
-    i386|i686) SB_ARCH="386" ;;
-    riscv64) SB_ARCH="riscv64" ;;
-    s390x) SB_ARCH="s390x" ;;
-    *) echo "❌ Unsupported architecture: $ARCH_RAW"; exit 1 ;;
-esac
-
-INSTALLED_VER=""
-if [ -x "$SB_BIN" ]; then
-    INSTALLED_VER=$("$SB_BIN" version 2>/dev/null | awk 'NR==1{print $3}' || true)
-fi
-
-echo "Checking for sing-box-extended updates..."
-LATEST_URL=$(curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' "https://github.com/shtorm-7/sing-box-extended/releases/latest" 2>/dev/null || true)
-LATEST_TAG="${LATEST_URL##*/}"
-
-if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" = "latest" ] || ! echo "$LATEST_TAG" | grep -qE '^v[0-9]+\.'; then
-    LATEST_TAG=$(curl -fsSL --max-time 15 "https://api.github.com/repos/shtorm-7/sing-box-extended/releases/latest" 2>/dev/null | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/' || true)
-fi
-
-if [ -z "$LATEST_TAG" ] || ! echo "$LATEST_TAG" | grep -qE '^v[0-9]+\.'; then
-    if [ -x "$SB_BIN" ]; then
-        echo "⚠️ Update check failed. Keeping installed sing-box-extended (${INSTALLED_VER:-unknown})."
-    else
-        echo "❌ Failed to resolve latest sing-box-extended release from GitHub."
-        exit 1
-    fi
-else
-    LATEST_VER="${LATEST_TAG#v}"
-    if [ "$INSTALLED_VER" = "$LATEST_VER" ]; then
-        echo "✅ sing-box-extended is already up to date (v${INSTALLED_VER})."
-    else
-        echo "⬇️ Installing/Updating sing-box-extended (${INSTALLED_VER:-none} -> ${LATEST_VER})..."
-        DOWNLOAD_URL="https://github.com/shtorm-7/sing-box-extended/releases/download/${LATEST_TAG}/sing-box-${LATEST_VER}-linux-${SB_ARCH}.tar.gz"
-        TMP_TAR=$(mktemp)
-        TMP_EXTRACT=$(mktemp -d)
-        if ! curl -fsSL "$DOWNLOAD_URL" -o "$TMP_TAR"; then
-            echo "❌ Failed to download: $DOWNLOAD_URL"
-            rm -rf "$TMP_TAR" "$TMP_EXTRACT"
-            exit 1
-        fi
-        tar -xzf "$TMP_TAR" -C "$TMP_EXTRACT"
-        EXTRACTED_BIN=$(find "$TMP_EXTRACT" -type f -name "sing-box" | head -n 1)
-        if [ -z "$EXTRACTED_BIN" ] || [ ! -s "$EXTRACTED_BIN" ]; then
-            echo "❌ sing-box binary not found inside downloaded archive."
-            rm -rf "$TMP_TAR" "$TMP_EXTRACT"
-            exit 1
-        fi
-        chmod 755 "$EXTRACTED_BIN"
-        mv -f "$EXTRACTED_BIN" "${SB_BIN}.new"
-        mv -f "${SB_BIN}.new" "$SB_BIN"
-        rm -rf "$TMP_TAR" "$TMP_EXTRACT"
-        echo "✅ Updated sing-box-extended to v${LATEST_VER}."
-    fi
-fi
-
-if [ ! -x "$SB_BIN" ]; then
-    echo "❌ sing-box binary not found at $SB_BIN after installation."
-    exit 1
-fi
-"$SB_BIN" version | head -n 1 || true
-
-# --- Load saved state if running unattended without new CLI options ---
-USE_SAVED=0
-if [ "$RECONFIG" -eq 0 ] && [ "$REALITY_ONLY" -eq 0 ] && [ "$#" -eq 0 ] && [ -f "$STATE_FILE" ]; then
-    # shellcheck disable=SC1090
-    source "$STATE_FILE"
-    REALITY_ONLY="${SAVED_REALITY_ONLY:-0}"
-    ENABLE_REALITY="${SAVED_ENABLE_REALITY:-0}"
-    if [ -z "${SERVER_PORT:-}" ]; then
-        SERVER_PORT="${SAVED_SERVER_PORT:-}"
-    fi
-    REALITY_PORTS=("${SAVED_REALITY_PORTS[@]}")
-    REALITY_SNIS=("${SAVED_REALITY_SNIS[@]}")
-    USE_SAVED=1
-    echo "ℹ️ Auto-applying saved configuration ($STATE_FILE). Run with --reconfig to change."
-fi
 
 if [ "$REALITY_ONLY" -eq 1 ]; then
     echo "---[ sing-box-extended VLESS Reality (TCP Vision) Only Startup Script ]---"
     echo "✅ Server Mode: VLESS Reality (TCP Vision) Only (No HTTP)"
     echo "✅ Static Reality Public Key (pbk): $REALITY_PUB_KEY"
 elif [ "$ENABLE_REALITY" -eq 1 ]; then
-    echo "---[ sing-box-extended VLESS + HTTP & Reality (TCP Vision) Startup Script ]---"
+    echo "---[ sing-box-extended VLESS + TCP HTTP & Reality (TCP Vision) Startup Script ]---"
     echo "✅ Server Mode: VLESS + HTTP/1.1 (Gaming VLESS Encryption, Accepts ANY Host) + VLESS Reality (TCP Vision)"
     echo "✅ Static Reality Public Key (pbk): $REALITY_PUB_KEY"
 else
@@ -300,6 +193,135 @@ else
 fi
 echo "✅ Default Link SNI/Host: $DEFAULT_SNI"
 echo "✅ Static UUID: $CLIENT_UUID"
+
+SINGBOX_BIN="/usr/local/bin/sing-box"
+CONFIG_DIR="/usr/local/etc/sing-box"
+CONFIG_PATH="${CONFIG_DIR}/config.json"
+SINGBOX_REPO="shtorm-7/sing-box-extended"
+
+mkdir -p "$CONFIG_DIR" /usr/local/bin
+
+# Ensure TMPDIR exists (fixes mktemp failure in /home/container/.tmp)
+if [ -n "${TMPDIR:-}" ]; then
+    mkdir -p "$TMPDIR" 2>/dev/null || export TMPDIR="/tmp"
+else
+    export TMPDIR="/tmp"
+fi
+mkdir -p "$TMPDIR"
+
+for cmd in curl tar; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "❌ Required command '$cmd' not found. Please install it first."
+        exit 1
+    fi
+done
+
+ARCH_RAW=$(uname -m)
+case "$ARCH_RAW" in
+    x86_64|amd64) SB_ARCH="amd64" ;;
+    aarch64|arm64) SB_ARCH="arm64" ;;
+    armv7l|armv7) SB_ARCH="armv7" ;;
+    armv6l) SB_ARCH="armv6" ;;
+    i386|i686) SB_ARCH="386" ;;
+    riscv64) SB_ARCH="riscv64" ;;
+    s390x) SB_ARCH="s390x" ;;
+    ppc64le) SB_ARCH="ppc64le" ;;
+    *) echo "❌ Unsupported architecture: $ARCH_RAW"; exit 1 ;;
+esac
+
+CURRENT_VERSION=""
+if [ -x "$SINGBOX_BIN" ]; then
+    CURRENT_VERSION=$("$SINGBOX_BIN" version 2>/dev/null | head -n 1 | awk '{print $3}')
+fi
+
+echo "Checking for sing-box-extended updates (${SINGBOX_REPO})..."
+LATEST_TAG=""
+API_JSON=$(curl -fsSL --connect-timeout 10 --max-time 20 "https://api.github.com/repos/${SINGBOX_REPO}/releases/latest" 2>/dev/null || true)
+if [ -n "$API_JSON" ]; then
+    LATEST_TAG=$(echo "$API_JSON" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)
+fi
+
+# Fallback via GitHub redirect if API is rate-limited
+if [ -z "$LATEST_TAG" ]; then
+    REDIRECT_URL=$(curl -fsIL -o /dev/null -w '%{url_effective}' --connect-timeout 10 --max-time 20 "https://github.com/${SINGBOX_REPO}/releases/latest" 2>/dev/null || true)
+    case "$REDIRECT_URL" in
+        */releases/tag/*)
+            LATEST_TAG="${REDIRECT_URL##*/}"
+            ;;
+    esac
+fi
+
+LATEST_VERSION="${LATEST_TAG#v}"
+
+if [ -n "$LATEST_VERSION" ]; then
+    if [ "$CURRENT_VERSION" = "$LATEST_VERSION" ] && [ -x "$SINGBOX_BIN" ]; then
+        echo "✅ sing-box-extended is already up to date (v${CURRENT_VERSION})."
+    else
+        echo "Installing/Updating sing-box-extended (${CURRENT_VERSION:-none} -> ${LATEST_VERSION})..."
+        ASSET_NAME="sing-box-${LATEST_VERSION}-linux-${SB_ARCH}.tar.gz"
+        DOWNLOAD_URL="https://github.com/${SINGBOX_REPO}/releases/download/${LATEST_TAG}/${ASSET_NAME}"
+
+        TMP_DIR=$(mktemp -d)
+        TMP_TAR="${TMP_DIR}/sing-box.tar.gz"
+        DOWNLOAD_OK=1
+
+        if ! curl -fsSL --connect-timeout 15 --max-time 180 "$DOWNLOAD_URL" -o "$TMP_TAR"; then
+            ALT_ASSET_NAME="sing-box-${LATEST_VERSION}-linux-${SB_ARCH}-glibc.tar.gz"
+            ALT_DOWNLOAD_URL="https://github.com/${SINGBOX_REPO}/releases/download/${LATEST_TAG}/${ALT_ASSET_NAME}"
+            echo "⚠️ Primary archive failed (${ASSET_NAME}). Trying ${ALT_ASSET_NAME}..."
+            if ! curl -fsSL --connect-timeout 15 --max-time 180 "$ALT_DOWNLOAD_URL" -o "$TMP_TAR"; then
+                DOWNLOAD_OK=0
+            fi
+        fi
+
+        if [ "$DOWNLOAD_OK" -eq 1 ] && tar -xzf "$TMP_TAR" -C "$TMP_DIR" 2>/dev/null; then
+            EXTRACTED_BIN=$(find "$TMP_DIR" -type f -name "sing-box" | head -n 1)
+            if [ -z "$EXTRACTED_BIN" ]; then
+                rm -rf "$TMP_DIR"
+                echo "❌ sing-box binary not found inside downloaded archive."
+                exit 1
+            fi
+
+            pkill -f "sing-box run" 2>/dev/null || true
+            sleep 1
+
+            cp -f "$EXTRACTED_BIN" "${SINGBOX_BIN}.tmp"
+            chmod 755 "${SINGBOX_BIN}.tmp"
+            mv -f "${SINGBOX_BIN}.tmp" "$SINGBOX_BIN"
+
+            EXTRACTED_LIB=$(find "$TMP_DIR" -type f -name "libcronet.so" | head -n 1 || true)
+            if [ -n "$EXTRACTED_LIB" ]; then
+                mkdir -p /usr/local/lib
+                cp -f "$EXTRACTED_LIB" /usr/local/lib/libcronet.so 2>/dev/null || true
+                ldconfig 2>/dev/null || true
+            fi
+
+            rm -rf "$TMP_DIR"
+            echo "✅ Installed sing-box-extended v${LATEST_VERSION}."
+        else
+            rm -rf "$TMP_DIR"
+            if [ -x "$SINGBOX_BIN" ]; then
+                echo "⚠️ Failed to download/extract update. Continuing with installed version (${CURRENT_VERSION:-unknown})."
+            else
+                echo "❌ Failed to download sing-box-extended from $DOWNLOAD_URL"
+                exit 1
+            fi
+        fi
+    fi
+else
+    if [ -x "$SINGBOX_BIN" ]; then
+        echo "⚠️ Could not check GitHub for updates. Continuing with installed version (${CURRENT_VERSION:-unknown})."
+    else
+        echo "❌ Could not fetch latest sing-box-extended release from GitHub and no binary is installed."
+        exit 1
+    fi
+fi
+
+if [ ! -x "$SINGBOX_BIN" ]; then
+    echo "❌ sing-box binary not found at $SINGBOX_BIN after installation."
+    exit 1
+fi
+"$SINGBOX_BIN" version | head -n 1 || true
 
 if [ -z "${SERVER_PORT:-}" ]; then
     if [ "$REALITY_ONLY" -eq 1 ]; then
@@ -317,131 +339,113 @@ done
 SERVER_PORT=$(echo "$SERVER_PORT" | tr -d '[:space:]')
 echo "✅ Using Port: $SERVER_PORT"
 
-if [ "$USE_SAVED" -eq 0 ]; then
-    REALITY_PORTS=()
-    REALITY_SNIS=()
+REALITY_PORTS=()
+REALITY_SNIS=()
 
-    if [ "$REALITY_ONLY" -eq 1 ]; then
-        SERVER_R_SNI="${SHARED_SNI:-$DEFAULT_SNI}"
-        REALITY_PORTS+=("$SERVER_PORT")
-        REALITY_SNIS+=("$SERVER_R_SNI")
-        echo "✅ Reality TCP Vision (SERVER_PORT) -> Port: $SERVER_PORT | SNI: $SERVER_R_SNI | pbk: $REALITY_PUB_KEY"
-    fi
+if [ "$REALITY_ONLY" -eq 1 ]; then
+    SERVER_R_SNI="${SHARED_SNI:-$DEFAULT_SNI}"
+    REALITY_PORTS+=("$SERVER_PORT")
+    REALITY_SNIS+=("$SERVER_R_SNI")
+    echo "✅ Reality TCP Vision (SERVER_PORT) -> Port: $SERVER_PORT | SNI: $SERVER_R_SNI | pbk: $REALITY_PUB_KEY"
+fi
 
-    if [ "$ENABLE_REALITY" -eq 1 ]; then
-        if [ -z "$REALITY_COUNT" ]; then
-            if [ "$REALITY_ONLY" -eq 1 ]; then
-                REALITY_COUNT=0
-            else
-                echo ""
+if [ "$ENABLE_REALITY" -eq 1 ]; then
+    if [ -z "$REALITY_COUNT" ]; then
+        if [ "$REALITY_ONLY" -eq 1 ]; then
+            REALITY_COUNT=0
+        else
+            echo ""
+            read -rp "How many Reality inbounds to create (1 or more)? [1]: " REALITY_COUNT
+            REALITY_COUNT=${REALITY_COUNT:-1}
+            while ! is_pos_int "$REALITY_COUNT"; do
+                echo "❌ Invalid number. Enter a positive integer (1 or more):"
                 read -rp "How many Reality inbounds to create (1 or more)? [1]: " REALITY_COUNT
                 REALITY_COUNT=${REALITY_COUNT:-1}
-                while ! is_pos_int "$REALITY_COUNT"; do
-                    echo "❌ Invalid number. Enter a positive integer (1 or more):"
-                    read -rp "How many Reality inbounds to create (1 or more)? [1]: " REALITY_COUNT
-                    REALITY_COUNT=${REALITY_COUNT:-1}
-                done
-            fi
+            done
+        fi
+    else
+        if [ "$REALITY_ONLY" -eq 1 ]; then
+            echo "✅ Creating $REALITY_COUNT additional Reality TCP Vision inbound(s) (Total: $((REALITY_COUNT + 1)))"
         else
-            if [ "$REALITY_ONLY" -eq 1 ]; then
-                echo "✅ Creating $REALITY_COUNT additional Reality TCP Vision inbound(s) (Total: $((REALITY_COUNT + 1)))"
+            echo "✅ Creating $REALITY_COUNT Reality TCP Vision inbound(s)"
+        fi
+    fi
+
+    if [ -n "$SHARED_SNI" ] && [ "$REALITY_COUNT" -ge 1 ]; then
+        echo "✅ Using shared Reality SNI: $SHARED_SNI"
+    fi
+
+    USED_PORTS=("$SERVER_PORT")
+
+    for (( i=1; i<=REALITY_COUNT; i++ )); do
+        echo ""
+        echo "--- Reality Inbound #$i ---"
+        DEFAULT_R_PORT=""
+        if [ "$i" -eq 1 ] && [ "$SERVER_PORT" != "443" ]; then
+            DEFAULT_R_PORT="443"
+        fi
+
+        PRESET_PORT="${ARG_PORTS[$i]:-}"
+        while true; do
+            if [ -n "$PRESET_PORT" ]; then
+                R_PORT="$PRESET_PORT"
+                PRESET_PORT=""
             else
-                echo "✅ Creating $REALITY_COUNT Reality TCP Vision inbound(s)"
-            fi
-        fi
-
-        if [ -n "$SHARED_SNI" ] && [ "$REALITY_COUNT" -ge 1 ]; then
-            echo "✅ Using shared Reality SNI: $SHARED_SNI"
-        fi
-
-        USED_PORTS=("$SERVER_PORT")
-
-        for (( i=1; i<=REALITY_COUNT; i++ )); do
-            echo ""
-            echo "--- Reality Inbound #$i ---"
-            DEFAULT_R_PORT=""
-            if [ "$i" -eq 1 ] && [ "$SERVER_PORT" != "443" ]; then
-                DEFAULT_R_PORT="443"
-            fi
-
-            PRESET_PORT="${ARG_PORTS[$i]:-}"
-            while true; do
-                if [ -n "$PRESET_PORT" ]; then
-                    R_PORT="$PRESET_PORT"
-                    PRESET_PORT=""
+                if [ -n "$DEFAULT_R_PORT" ]; then
+                    read -rp "Reality #$i Port [$DEFAULT_R_PORT]: " R_PORT
+                    R_PORT=${R_PORT:-$DEFAULT_R_PORT}
                 else
-                    if [ -n "$DEFAULT_R_PORT" ]; then
-                        read -rp "Reality #$i Port [$DEFAULT_R_PORT]: " R_PORT
-                        R_PORT=${R_PORT:-$DEFAULT_R_PORT}
-                    else
-                        read -rp "Reality #$i Port: " R_PORT
-                    fi
-                    R_PORT=$(echo "$R_PORT" | tr -d '[:space:]')
+                    read -rp "Reality #$i Port: " R_PORT
                 fi
+                R_PORT=$(echo "$R_PORT" | tr -d '[:space:]')
+            fi
 
-                if ! is_valid_port "$R_PORT"; then
-                    echo "❌ Invalid port. Enter a number between 1 and 65535."
-                    continue
+            if ! is_valid_port "$R_PORT"; then
+                echo "❌ Invalid port. Enter a number between 1 and 65535."
+                continue
+            fi
+
+            PORT_CONFLICT=0
+            for used in "${USED_PORTS[@]}"; do
+                if [ "$R_PORT" = "$used" ]; then
+                    PORT_CONFLICT=1
+                    break
                 fi
+            done
+            if [ "$PORT_CONFLICT" -eq 1 ]; then
+                echo "❌ Port $R_PORT is already in use by another inbound. Choose a different port."
+                DEFAULT_R_PORT=""
+                continue
+            fi
+            break
+        done
+        USED_PORTS+=("$R_PORT")
 
-                PORT_CONFLICT=0
-                for used in "${USED_PORTS[@]}"; do
-                    if [ "$R_PORT" = "$used" ]; then
-                        PORT_CONFLICT=1
-                        break
-                    fi
-                done
-                if [ "$PORT_CONFLICT" -eq 1 ]; then
-                    echo "❌ Port $R_PORT is already in use by another inbound. Choose a different port."
-                    DEFAULT_R_PORT=""
+        if [ -n "${ARG_SNIS[$i]:-}" ]; then
+            R_SNI="${ARG_SNIS[$i]}"
+        elif [ -n "$SHARED_SNI" ]; then
+            R_SNI="$SHARED_SNI"
+        else
+            while true; do
+                read -rp "Reality #$i SNI (e.g. playstation.net) [playstation.net]: " R_SNI
+                R_SNI=${R_SNI:-playstation.net}
+                R_SNI=$(clean_sni "$R_SNI")
+                if ! is_valid_sni "$R_SNI"; then
+                    echo "❌ Invalid SNI domain. Enter a valid hostname (e.g. playstation.net)."
                     continue
                 fi
                 break
             done
-            USED_PORTS+=("$R_PORT")
+        fi
 
-            if [ -n "${ARG_SNIS[$i]:-}" ]; then
-                R_SNI="${ARG_SNIS[$i]}"
-            elif [ -n "$SHARED_SNI" ]; then
-                R_SNI="$SHARED_SNI"
-            else
-                while true; do
-                    read -rp "Reality #$i SNI (e.g. playstation.net) [playstation.net]: " R_SNI
-                    R_SNI=${R_SNI:-playstation.net}
-                    R_SNI=$(clean_sni "$R_SNI")
-                    if ! is_valid_sni "$R_SNI"; then
-                        echo "❌ Invalid SNI domain. Enter a valid hostname (e.g. playstation.net)."
-                        continue
-                    fi
-                    break
-                done
-            fi
+        REALITY_PORTS+=("$R_PORT")
+        REALITY_SNIS+=("$R_SNI")
 
-            REALITY_PORTS+=("$R_PORT")
-            REALITY_SNIS+=("$R_SNI")
-
-            echo "✅ Reality #$i -> Port: $R_PORT | SNI: $R_SNI | pbk: $REALITY_PUB_KEY"
-        done
-    fi
-else
-    # Keep port synchronized if SERVER_PORT env changed in REALITY_ONLY mode
-    if [ "$REALITY_ONLY" -eq 1 ] && [ "${#REALITY_PORTS[@]}" -ge 1 ]; then
-        REALITY_PORTS[0]="$SERVER_PORT"
-    fi
+        echo "✅ Reality #$i -> Port: $R_PORT | SNI: $R_SNI | pbk: $REALITY_PUB_KEY"
+    done
 fi
 
-# Save current settings for unattended re-runs
-{
-    echo "SAVED_REALITY_ONLY=${REALITY_ONLY}"
-    echo "SAVED_ENABLE_REALITY=${ENABLE_REALITY}"
-    echo "SAVED_SERVER_PORT=${SERVER_PORT}"
-    echo "SAVED_REALITY_PORTS=(${REALITY_PORTS[*]})"
-    echo "SAVED_REALITY_SNIS=(${REALITY_SNIS[*]})"
-} > "$STATE_FILE"
-chmod 644 "$STATE_FILE"
-
-SERVER_IP=$(curl -fs4 --max-time 5 ifconfig.me || curl -fs4 --max-time 5 api.ipify.org || curl -fs4 --max-time 5 icanhazip.com || echo "YOUR_SERVER_IP")
-SERVER_IP=$(echo "$SERVER_IP" | tr -d '[:space:]')
+SERVER_IP=$(curl -fs4 --connect-timeout 5 ifconfig.me || curl -fs4 --connect-timeout 5 api.ipify.org || curl -fs4 --connect-timeout 5 icanhazip.com || true)
 
 {
     cat << JSON
@@ -503,7 +507,7 @@ JSON
       "listen_port": ${R_PORT},
       "users": [
         {
-          "name": "nrnet",
+          "name": "nrnet-reality-${R_NUM}",
           "uuid": "${CLIENT_UUID}",
           "flow": "xtls-rprx-vision"
         }
@@ -546,29 +550,26 @@ JSON
 chmod 644 "$CONFIG_PATH"
 
 echo "Validating configuration..."
-if ! "$SB_BIN" check -c "$CONFIG_PATH"; then
+if ! "$SINGBOX_BIN" check -c "$CONFIG_PATH"; then
     echo "❌ Config validation failed, aborting."
     exit 1
 fi
 
 echo "Stopping any existing xray / sing-box processes..."
-systemctl stop sing-box 2>/dev/null || true
 systemctl stop xray 2>/dev/null || true
-pkill -x sing-box 2>/dev/null || true
-pkill -x xray 2>/dev/null || true
+systemctl stop sing-box 2>/dev/null || true
+pkill -f "xray run" 2>/dev/null || true
+pkill -f "sing-box run" 2>/dev/null || true
 sleep 1
 
 echo "Starting sing-box-extended with nohup..."
-nohup "$SB_BIN" run -c "$CONFIG_PATH" > "$LOG_FILE" 2>&1 &
-SB_PID=$!
+nohup "$SINGBOX_BIN" run -c "$CONFIG_PATH" > /dev/null 2>&1 &
 sleep 1
 
-if kill -0 "$SB_PID" 2>/dev/null; then
-    echo "✅ sing-box-extended is up and running in background (PID: $SB_PID)."
+if pgrep -f "sing-box run" > /dev/null; then
+    echo "sing-box-extended is up and running in background."
 else
-    echo "⚠️ Process failed to stay alive. Log output:"
-    cat "$LOG_FILE" 2>/dev/null || true
-    echo "Test manually with: $SB_BIN run -c $CONFIG_PATH"
+    echo "⚠️ Process failed to stay alive. Test manually with: $SINGBOX_BIN run -c $CONFIG_PATH"
 fi
 
 echo ""
@@ -597,8 +598,7 @@ chmod +x "$NRNET_SCRIPT"
 echo " ╔══════════════════════════════════════════╗"
 echo " ║            ✅ SETUP COMPLETE             ║"
 echo " ╠══════════════════════════════════════════╣"
-echo "Script By Nour Dalal (sing-box-extended)"
-echo "Running auto-update & config deployment..."
+echo "Script By Nour Dalal"
+echo "Done (s)! Run with:"
+echo "bash $NRNET_SCRIPT"
 echo " ╚══════════════════════════════════════════╝"
-
-exec bash "$NRNET_SCRIPT" "$@"
