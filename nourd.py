@@ -9,8 +9,8 @@ import shutil
 import traceback
 import threading
 
-NOUR_SCRIPT_NAME = "nour.sh"
-NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour.sh"
+NOUR_SCRIPT_NAME = "nour"
+NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour"
 
 def main():
     print("Done (s)! For help, type help")
