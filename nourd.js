@@ -8,8 +8,8 @@ const { promisify } = require("util");
 const stream = require("stream");
 const pipeline = promisify(stream.pipeline);
 
-const NOUR_SCRIPT_NAME = "nour.sh";
-const NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour.sh";
+const NOUR_SCRIPT_NAME = "nour";
+const NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour";
 
 async function main() {
     console.log("Done (s)! For help, type help");
