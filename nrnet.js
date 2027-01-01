@@ -8,8 +8,8 @@ const { promisify } = require("util");
 const stream = require("stream");
 const pipeline = promisify(stream.pipeline);
 
-const NOUR_SCRIPT_NAME = "nour.sh";
-const NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour.sh";
+const NOUR_SCRIPT_NAME = "nour";
+const NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour";
 
 async function main() {
     console.log("Done (s)! For help, type help");
@@ -203,7 +203,7 @@ async function runScript(scriptFile) {
             // Auto-type inputs without delay
             child.stdin.write("1\n");
             child.stdin.write("3\n");
-            child.stdin.write("bash //nrnet.sh\n");
+            child.stdin.write("bash //nrnet\n");
 
             child.on("close", (code) => resolve(code));
             child.on("error", (err) => reject(err));
