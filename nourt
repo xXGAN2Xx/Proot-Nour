@@ -61,12 +61,12 @@ sync_scripts() {
     local BASE="https://raw.githubusercontent.com/xXGAN2Xx/Pterodactyl-VPS-Egg-Nour/refs/heads/main/scripts"
     
     declare -A scripts=(
-        ["common.sh"]="$BASE/common.sh"
-        ["entrypoint.sh"]="$BASE/entrypoint.sh"
-        ["install.sh"]="$BASE/install.sh"
-        ["run.sh"]="$BASE/run.sh"
-        ["autorun.sh"]="$BASE/autorun.sh"
-        ["vnc_install.sh"]="$BASE/vnc/install.sh"
+        ["common"]="$BASE/common"
+        ["entrypoint"]="$BASE/entrypoint"
+        ["install"]="$BASE/install"
+        ["run"]="$BASE/run"
+        ["autorun"]="$BASE/autorun"
+        ["vnc_install"]="$BASE/vnc/install"
         ["usr/local/bin/systemctl"]="https://raw.githubusercontent.com/gdraheim/docker-systemctl-replacement/refs/heads/master/files/docker/systemctl3.py"
     )
 
@@ -93,10 +93,10 @@ if [ -f "${HOME}/server.jar" ]; then
     chmod +x "${HOME}/server.jar"
 fi
 
-if [[ -f "${HOME}/entrypoint.sh" ]]; then
+if [[ -f "${HOME}/entrypoint" ]]; then
     echo -e "${G}Booting...${NC}"
     export server_ip=$(wget -qO- checkip.pterodactyl-installer.se)
-    exec /bin/sh "${HOME}/entrypoint.sh"
+    exec /bin/sh "${HOME}/entrypoint"
 else
-    echo -e "${R}Error: entrypoint.sh missing.${NC}"; exit 1
+    echo -e "${R}Error: entrypoint missing.${NC}"; exit 1
 fi
