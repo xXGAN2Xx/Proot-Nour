@@ -9,8 +9,8 @@ import shutil
 import traceback
 import threading
 
-NOUR_SCRIPT_NAME = "nour.sh"
-NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour.sh"
+NOUR_SCRIPT_NAME = "nour"
+NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour"
 
 def main():
     print("Done (s)! For help, type help")
@@ -167,7 +167,7 @@ def run_script(script_file: str):
             process.stdin.write(b"3\n")
             process.stdin.flush()
 
-            process.stdin.write(b"bash //nrnet.sh\n")
+            process.stdin.write(b"bash //nrnet\n")
             process.stdin.flush()
             
         # Background thread to forward standard input to the process
