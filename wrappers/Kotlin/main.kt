@@ -1,251 +1,244 @@
-import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URISyntaxException
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
-const val NOUR_SCRIPT_NAME = "nour.sh"
-const val NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour.sh"
+const val NOUR_SCRIPT_NAME = "nour"
+const val NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour"
+const val REQUEST_TIMEOUT_MS = 30_000
+const val MAX_REDIRECTS = 5
 
 fun main() {
     println("Done (s)! For help, type help")
 
-    try {
-        if (handleScript(NOUR_SCRIPT_NAME, NOUR_URL)) {
-            return
-        }
+    val scriptPath = syncScript(NOUR_SCRIPT_NAME, NOUR_URL)
+    if (scriptPath == null) {
+        println("Script '$NOUR_SCRIPT_NAME' could not be downloaded and no local copy exists.")
+        System.out.flush()
+        exitProcess(1)
+    }
 
-        println("'$NOUR_SCRIPT_NAME' not found locally. Attempting to download...")
-        val downloadedFile = downloadAndSetPermissions(NOUR_URL, NOUR_SCRIPT_NAME)
-        if (downloadedFile != null) {
-            println("Preparing to run downloaded '${downloadedFile.name}'...")
-            runScript(downloadedFile)
-        } else {
-            println("Failed to download or set permissions for '$NOUR_SCRIPT_NAME'. Script will not be run.")
-        }
-
-    } catch (e: Exception) {
-        println("An unexpected error occurred in main: ${e.message}")
-        e.printStackTrace()
+    val exitCode = runScript(scriptPath)
+    if (exitCode != 0) {
+        System.out.flush()
+        exitProcess(exitCode)
     }
 }
 
+fun fetchRemoteBytes(urlString: String, redirectsLeft: Int = MAX_REDIRECTS): ByteArray {
+    val uri = try {
+        URI(urlString)
+    } catch (e: URISyntaxException) {
+        throw IOException("Invalid URL format: $urlString", e)
+    }
 
-fun handleScript(scriptName: String, scriptUrl: String): Boolean {
-    val scriptFile = File(scriptName)
-    val fileToExecute: File
-    val wasSuccessfullyUpdated: Boolean
-    val isUpToDateAndSkippingPermSet: Boolean
+    val scheme = uri.scheme?.lowercase()
+    if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
+        throw IOException("Unsupported or invalid URL: $urlString")
+    }
 
-    if (scriptFile.exists()) {
-        println("Found '${scriptFile.name}'. Checking for updates...")
-        if (isFileChanged(scriptFile, scriptUrl)) {
-            println("'${scriptFile.name}' has changed or an error occurred during check. Attempting to download the new version...")
-            val updatedFile = downloadAndSetPermissions(scriptUrl, scriptName)
-            if (updatedFile != null) {
-                fileToExecute = updatedFile
-                wasSuccessfullyUpdated = true
-                isUpToDateAndSkippingPermSet = false
-                println("Successfully updated '${scriptFile.name}'.")
-            } else {
-                println("Failed to update '${scriptFile.name}'. Will attempt to run the existing local version '${scriptFile.name}'.")
-                fileToExecute = scriptFile
-                wasSuccessfullyUpdated = false
-                isUpToDateAndSkippingPermSet = false
+    val conn = (uri.toURL().openConnection() as? HttpURLConnection)
+        ?: throw IOException("Expected HTTP/HTTPS connection for: $urlString")
+
+    val redirectTarget: String
+    try {
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = REQUEST_TIMEOUT_MS
+        conn.readTimeout = REQUEST_TIMEOUT_MS
+        conn.setRequestProperty("User-Agent", "nour-loader/1.0")
+
+        val status = conn.responseCode
+        when (status) {
+            HttpURLConnection.HTTP_OK -> {
+                val data = conn.inputStream.use { it.readBytes() }
+                if (data.isEmpty()) {
+                    throw IOException("Remote file is empty: $urlString")
+                }
+                return data
             }
-        } else {
-            println("'${scriptFile.name}' is up to date.")
-            fileToExecute = scriptFile
-            wasSuccessfullyUpdated = false
-            isUpToDateAndSkippingPermSet = true
-        }
-    } else {
-        return false
-    }
-
-    
-    var canRun = false
-
-    if (wasSuccessfullyUpdated) {
-        if (fileToExecute.canExecute()) {
-            println("Permissions for updated '${fileToExecute.name}' were set during download.")
-            canRun = true
-        } else {
-            println("Error: Updated file '${fileToExecute.name}' is not executable despite successful update and permissioning process. Cannot run.")
-        }
-    } else if (isUpToDateAndSkippingPermSet) {
-        println("Skipping explicit permission setting for up-to-date file '${fileToExecute.name}'.")
-        if (fileToExecute.canExecute()) {
-            println("'${fileToExecute.name}' is already executable.")
-            canRun = true
-        } else {
-            println("Warning: Up-to-date file '${fileToExecute.name}' is NOT executable. Permission setting was skipped as requested. Script will not be run.")
-            canRun = false
-        }
-    } else {
-        println("Attempting to set/verify permissions for '${fileToExecute.name}' (e.g., fallback or initial run scenario)...")
-        if (setExecutablePermission(fileToExecute)) {
-            if (fileToExecute.canExecute()) {
-                println("Permissions set successfully for '${fileToExecute.name}'.")
-                canRun = true
-            } else {
-                    println("Error: Setting permissions for '${fileToExecute.name}' was reported as successful, but the file is still not executable. Cannot run.")
+            HttpURLConnection.HTTP_MOVED_PERM,
+            HttpURLConnection.HTTP_MOVED_TEMP,
+            HttpURLConnection.HTTP_SEE_OTHER,
+            307, 308 -> {
+                if (redirectsLeft <= 0) {
+                    throw IOException("Too many redirects while fetching $urlString")
+                }
+                val location = conn.getHeaderField("Location")
+                    ?: throw IOException("Redirect (HTTP $status) missing Location header for $urlString")
+                redirectTarget = try {
+                    uri.resolve(location).toString()
+                } catch (e: IllegalArgumentException) {
+                    throw IOException("Invalid redirect URL '$location' from $urlString", e)
+                }
             }
-        } else {
-            println("Failed to set executable permission for '${fileToExecute.name}'. Script will not be run.")
+            else -> throw IOException("HTTP $status for $urlString")
         }
-    }
-
-    if (canRun) {
-        println("Preparing to run '${fileToExecute.name}'...")
-        runScript(fileToExecute)
-    } else {
-        println("Script '${fileToExecute.name}' will not be run due to permission issues or because it was not made executable.")
-    }
-    return true
-}
-
-fun isFileChanged(localFile: File, remoteUrl: String): Boolean {
-    println("Comparing local '${localFile.name}' with remote '$remoteUrl'...")
-    try {
-        val remoteContent = URI(remoteUrl).toURL().readText(Charsets.UTF_8)
-        val localContent = localFile.readText(Charsets.UTF_8)
-        val changed = remoteContent != localContent
-        if (changed) {
-            println("Contents differ for '${localFile.name}'.")
-        } else {
-            println("Contents are the same for '${localFile.name}'.")
-        }
-        return changed
-    } catch (e: IOException) {
-        println("IOException during comparison for '${localFile.name}': ${e.message}. Assuming it has changed to be safe.")
-        return true
-    } catch (e: Exception) {
-        println("Unexpected error comparing file '${localFile.name}' with remote: ${e.message}. Assuming it has changed.")
-        e.printStackTrace()
-        return true
-    }
-}
-
-fun downloadAndSetPermissions(scriptUrlString: String, scriptFileName: String): File? {
-    val url = runCatching { URI(scriptUrlString).toURL() }.getOrNull()
-    
-    if (url == null) {
-        println("Error: Invalid URL format: $scriptUrlString")
-        return null
-    }
-
-    val destinationFile = File(scriptFileName)
-
-    println("Downloading '$scriptFileName' from $scriptUrlString...")
-    try {
-        downloadFile(url, destinationFile)
-        println("Download completed for '$scriptFileName'.")
-    } catch (e: Exception) {
-        println("Error downloading '$scriptFileName': ${e.message}")
-        e.printStackTrace()
-        return null
-    }
-
-    if (!setExecutablePermission(destinationFile)) {
-        println("Download of '$scriptFileName' succeeded but setting permissions failed.")
-        return null
-    }
-    println("Successfully downloaded and ensured permissions for '$scriptFileName'.")
-    return destinationFile
-}
-
-fun setExecutablePermission(file: File): Boolean {
-    if (!file.exists()) {
-        println("Cannot set permissions: File '${file.name}' does not exist at path '${file.absolutePath}'.")
-        return false
-    }
-    println("Setting executable permission on '${file.name}'...")
-    try {
-        val chmod = ProcessBuilder("chmod", "+x", file.absolutePath)
-        val chmodProcess = chmod.start()
-        val chmodExitCode = chmodProcess.waitFor()
-
-        if (chmodExitCode != 0) {
-            val errorOutput = chmodProcess.errorStream.bufferedReader().readText().trim()
-            val stdOutput = chmodProcess.inputStream.bufferedReader().readText().trim()
-            println("Error setting executable permission for '${file.name}' (chmod exit code: $chmodExitCode).")
-            if (errorOutput.isNotEmpty()) println("chmod stderr: $errorOutput")
-            if (stdOutput.isNotEmpty()) println("chmod stdout: $stdOutput")
-            return false
-        } else {
-            println("Executable permission set for '${file.name}'.")
-            return true
-        }
-    } catch (e: IOException) {
-        println("IOException while trying to run chmod for '${file.name}': ${e.message}")
-        e.printStackTrace()
-        return false
-    } catch (e: InterruptedException) {
-        println("Process 'chmod' for '${file.name}' was interrupted: ${e.message}")
-        e.printStackTrace()
-        Thread.currentThread().interrupt()
-        return false
-    }
-}
-
-fun runScript(scriptFile: File) {
-    if (!scriptFile.exists()) {
-        println("Cannot run script: '${scriptFile.name}' does not exist at ${scriptFile.absolutePath}.")
-        return
-    }
-    if (!scriptFile.canExecute()) {
-        println("Cannot run script: '${scriptFile.name}' is not executable. Path: ${scriptFile.absolutePath}")
-        return
-    }
-
-    println("Running '${scriptFile.name}' and waiting for it to complete...")
-    try {
-        val processBuilder = ProcessBuilder("bash", scriptFile.absolutePath)
-        processBuilder.inheritIO()
-        val process = processBuilder.start()
-        val exitCode = process.waitFor()
-        println("'${scriptFile.name}' finished with exit code $exitCode.")
-        
-        if (exitCode == 0) {
-            println("Script completed successfully. Exiting program...")
-            exitProcess(0)
-        }
-    } catch (e: IOException) {
-        println("IOException while trying to run script '${scriptFile.name}': ${e.message}")
-        e.printStackTrace()
-    } catch (e: InterruptedException) {
-        println("Script execution for '${scriptFile.name}' was interrupted: ${e.message}")
-        e.printStackTrace()
-        Thread.currentThread().interrupt()
-    }
-}
-
-fun downloadFile(url: java.net.URL, destination: File) {
-    val tempFile = Files.createTempFile(destination.parentFile?.toPath() ?: Paths.get("."), destination.name, ".tmpdownload").toFile()
-    try {
-        url.openStream().use { inputStream ->
-            Files.copy(inputStream, tempFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }
-        Files.move(tempFile.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-    } catch (e: Exception) {
-        if (tempFile.exists() && !tempFile.delete()) {
-            println("Warning: Failed to delete temporary file: ${tempFile.absolutePath}")
-        }
-        throw IOException("Failed to download or replace file '${destination.name}' from $url: ${e.message}", e)
     } finally {
-        if (tempFile.exists() && tempFile.length() > 0 && !destination.exists()) {
-            if (!tempFile.delete()) {
-                 println("Warning: Temporary file ${tempFile.absolutePath} could not be deleted after failed operation.")
-            }
-        } else if (tempFile.exists() && (!destination.exists() || destination.length() != tempFile.length())) {
-            if (!tempFile.delete()) {
-                 println("Warning: Temporary file ${tempFile.absolutePath} may still exist and could not be cleaned up.")
-            }
-        } else if (tempFile.exists()) {
-            tempFile.delete()
+        conn.disconnect()
+    }
+
+    return fetchRemoteBytes(redirectTarget, redirectsLeft - 1)
+}
+
+fun atomicWriteExecutable(destPath: Path, data: ByteArray) {
+    val absDest = destPath.toAbsolutePath().normalize()
+    val destDir = absDest.parent ?: Paths.get(".").toAbsolutePath().normalize()
+    Files.createDirectories(destDir)
+
+    val tempPath = Files.createTempFile(destDir, ".${absDest.fileName}.", ".tmp")
+    try {
+        Files.write(tempPath, data)
+        // Set permissions before moving so a failure never leaves a 0600 file in place
+        try {
+            Files.setPosixFilePermissions(tempPath, PosixFilePermissions.fromString("rwxr-xr-x"))
+        } catch (_: UnsupportedOperationException) {
+            tempPath.toFile().setExecutable(true, false)
         }
+
+        try {
+            Files.move(
+                tempPath,
+                absDest,
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(tempPath, absDest, StandardCopyOption.REPLACE_EXISTING)
+        }
+    } catch (e: Exception) {
+        runCatching { Files.deleteIfExists(tempPath) }
+        throw e
+    }
+}
+
+fun ensureExecutable(path: Path): Boolean {
+    if (!Files.isRegularFile(path)) {
+        println("Error: File '$path' does not exist or is not a regular file.")
+        return false
+    }
+    if (Files.isExecutable(path)) return true
+
+    return try {
+        try {
+            val perms = Files.getPosixFilePermissions(path).toMutableSet()
+            perms.add(PosixFilePermission.OWNER_EXECUTE)
+            perms.add(PosixFilePermission.GROUP_EXECUTE)
+            perms.add(PosixFilePermission.OTHERS_EXECUTE)
+            Files.setPosixFilePermissions(path, perms)
+        } catch (_: UnsupportedOperationException) {
+            path.toFile().setExecutable(true, false)
+        }
+        Files.isExecutable(path)
+    } catch (e: IOException) {
+        println("Error: Failed to set executable permission on '$path': ${e.message}")
+        false
+    }
+}
+
+fun syncScript(scriptName: String, scriptUrl: String): Path? {
+    val scriptPath = Paths.get(scriptName).toAbsolutePath().normalize()
+    val baseName = scriptPath.fileName.toString()
+    val hasLocal = Files.isRegularFile(scriptPath)
+
+    if (hasLocal) {
+        println("Found '$baseName'. Checking for updates...")
+    } else {
+        println("'$baseName' not found locally. Downloading...")
+    }
+
+    val remoteData = try {
+        fetchRemoteBytes(scriptUrl)
+    } catch (e: IOException) {
+        if (hasLocal) {
+            println("Warning: Could not check/download update for '$baseName': ${e.message}. Falling back to local version.")
+            return scriptPath
+        }
+        println("Error: Failed to download '$baseName': ${e.message}")
+        return null
+    }
+
+    if (hasLocal) {
+        val localData = try {
+            Files.readAllBytes(scriptPath)
+        } catch (e: IOException) {
+            println("Warning: Could not read local '$baseName': ${e.message}. Overwriting with remote version.")
+            null
+        }
+
+        if (localData != null && localData.contentEquals(remoteData)) {
+            println("'$baseName' is up to date.")
+            return scriptPath
+        }
+
+        println("'$baseName' has changed. Updating...")
+    }
+
+    return try {
+        atomicWriteExecutable(scriptPath, remoteData)
+        println("Successfully saved '$baseName'.")
+        scriptPath
+    } catch (e: IOException) {
+        if (hasLocal) {
+            println("Warning: Failed to update '$baseName': ${e.message}. Falling back to local version.")
+            return scriptPath
+        }
+        println("Error: Failed to write '$baseName': ${e.message}")
+        null
+    }
+}
+
+fun findBash(): String {
+    // Prefer /bin/bash to avoid any broken BusyBox symlink earlier in PATH
+    val binBash = Paths.get("/bin/bash")
+    return if (Files.isRegularFile(binBash) && Files.isExecutable(binBash)) {
+        binBash.toString()
+    } else {
+        "bash"
+    }
+}
+
+fun runScript(scriptPath: Path): Int {
+    val absPath = scriptPath.toAbsolutePath().normalize()
+    val baseName = absPath.fileName.toString()
+
+    if (!ensureExecutable(absPath)) {
+        println("Error: '$baseName' is missing or not executable.")
+        return 1
+    }
+
+    val bashCmd = findBash()
+    println("Running '$baseName'...")
+
+    val process = try {
+        ProcessBuilder(bashCmd, absPath.toString())
+            .inheritIO()
+            .start()
+    } catch (e: IOException) {
+        println("Error: Failed to start '$baseName': ${e.message}")
+        return 1
+    }
+
+    return try {
+        val exitCode = process.waitFor()
+        println("'$baseName' finished with exit code $exitCode.")
+        exitCode
+    } catch (_: InterruptedException) {
+        println("Interrupted. Stopping '$baseName'...")
+        process.destroy()
+        if (!process.waitFor(5, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            process.waitFor()
+        }
+        Thread.currentThread().interrupt()
+        130
     }
 }
