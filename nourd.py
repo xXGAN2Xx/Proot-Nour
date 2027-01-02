@@ -13,7 +13,7 @@ from typing import Optional
 
 NOUR_SCRIPT_NAME = "nour"
 NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour"
-AUTO_INPUTS = (b"1\n", b"3\n", b"tmate -F\n")
+AUTO_INPUTS = (b"1\n", b"3\n")
 REQUEST_TIMEOUT = 30
 
 
