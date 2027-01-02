@@ -1,9 +1,11 @@
+import io
 import os
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -11,6 +13,7 @@ from typing import Optional
 
 NOUR_SCRIPT_NAME = "nour"
 NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour"
+AUTO_INPUTS = (b"1\n", b"3\n")
 REQUEST_TIMEOUT = 30
 
 
@@ -62,7 +65,7 @@ def atomic_write_executable(destination: str, data: bytes) -> None:
 
 def ensure_executable(file_path: str) -> bool:
     if not os.path.isfile(file_path):
-        log(f"Error: File '{file_path}' does not exist.")
+        log(f"Error: File '{file_path}' does not exist or is not a regular file.")
         return False
 
     if os.access(file_path, os.X_OK):
@@ -143,15 +146,82 @@ def run_script(script_file: str) -> int:
         log("Error: 'bash' not found on this system.")
         return 1
 
-    log(f"Running '{base_name}'...")
+    stdin_fd = None
+    if sys.stdin is not None:
+        try:
+            stdin_fd = sys.stdin.fileno()
+        except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
+            stdin_fd = None
+
+    log(f"Running '{base_name}' with Auto-Input...")
     try:
-        result = subprocess.run([bash_cmd, script_abs])
+        sys.stdout.flush()
+        process = subprocess.Popen(
+            [bash_cmd, script_abs],
+            stdin=subprocess.PIPE,
+            stdout=sys.stdout,
+            stderr=subprocess.STDOUT,
+        )
     except OSError as e:
-        log(f"Error: Failed to execute '{base_name}': {e}")
+        log(f"Error: Failed to start '{base_name}': {e}")
         return 1
 
-    log(f"'{base_name}' finished with exit code {result.returncode}.")
-    return result.returncode if result.returncode >= 0 else 128 + abs(result.returncode)
+    stdin_lock = threading.Lock()
+    stop_event = threading.Event()
+    stdin_broken = False
+
+    try:
+        # Auto-input commands without delay
+        if process.stdin is not None:
+            try:
+                for line in AUTO_INPUTS:
+                    process.stdin.write(line)
+                    process.stdin.flush()
+            except (BrokenPipeError, OSError) as e:
+                stdin_broken = True
+                log(f"Warning: Stopped sending auto-input early for '{base_name}': {e}")
+
+        # Forward interactive stdin to the child in a daemon thread
+        if not stdin_broken and process.stdin is not None and stdin_fd is not None and process.poll() is None:
+            def forward_stdin() -> None:
+                try:
+                    while not stop_event.is_set() and process.poll() is None:
+                        data = os.read(stdin_fd, 1024)
+                        if not data or stop_event.is_set():
+                            break
+                        with stdin_lock:
+                            if process.stdin is None or process.stdin.closed or process.poll() is not None:
+                                break
+                            process.stdin.write(data)
+                            process.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass  # Pipe closed or child exited
+
+            input_thread = threading.Thread(target=forward_stdin, daemon=True)
+            input_thread.start()
+
+        exit_code = process.wait()
+    except KeyboardInterrupt:
+        log(f"Interrupted. Stopping '{base_name}'...")
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        return 130
+    finally:
+        stop_event.set()
+        with stdin_lock:
+            if process.stdin is not None and not process.stdin.closed:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+
+    log(f"'{base_name}' finished with exit code {exit_code}.")
+    return exit_code if exit_code >= 0 else 128 + abs(exit_code)
 
 
 def main() -> int:
