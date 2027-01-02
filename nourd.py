@@ -1,229 +1,239 @@
+import io
 import os
+import shutil
+import stat
+import subprocess
 import sys
-import urllib.request
+import tempfile
+import threading
 import urllib.error
 import urllib.parse
-import subprocess
-import tempfile
-import shutil
-import traceback
-import threading
+import urllib.request
+from typing import Optional
 
 NOUR_SCRIPT_NAME = "nour"
 NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour"
+AUTO_INPUTS = (b"1\n", b"3\n", b"tmate -F\n")
+REQUEST_TIMEOUT = 30
 
-def main():
-    print("Done (s)! For help, type help")
 
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def fetch_remote_bytes(url: str) -> bytes:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid URL format: {url}")
+
+    req = urllib.request.Request(url, headers={"User-Agent": "nour-loader/1.0"})
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as response:
+        status = getattr(response, "status", 200)
+        if status != 200:
+            raise urllib.error.HTTPError(
+                url, status, f"Unexpected status {status}", response.headers, None
+            )
+        data = response.read()
+
+    if not data:
+        raise IOError(f"Remote file is empty: {url}")
+
+    return data
+
+
+def atomic_write_executable(destination: str, data: bytes) -> None:
+    dest_abs = os.path.abspath(destination)
+    dest_dir = os.path.dirname(dest_abs)
+    dest_name = os.path.basename(dest_abs)
+    os.makedirs(dest_dir, exist_ok=True)
+
+    fd, temp_path = tempfile.mkstemp(dir=dest_dir, prefix=f".{dest_name}.", suffix=".tmp")
     try:
-        if handle_script(NOUR_SCRIPT_NAME, NOUR_URL):
-            return
+        with os.fdopen(fd, "wb") as out_file:
+            out_file.write(data)
+        # Set permissions before replacing so a failure never leaves a 0600 file in place
+        os.chmod(temp_path, 0o755)
+        os.replace(temp_path, dest_abs)
+    except Exception:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                log(f"Warning: Failed to remove temporary file '{temp_path}'.")
+        raise
 
-        print(f"'{NOUR_SCRIPT_NAME}' not found locally. Attempting to download...")
-        downloaded_file = download_and_set_permissions(NOUR_URL, NOUR_SCRIPT_NAME)
-        if downloaded_file is not None:
-            print(f"Preparing to run downloaded '{os.path.basename(downloaded_file)}'...")
-            run_script(downloaded_file)
-        else:
-            print(f"Failed to download or set permissions for '{NOUR_SCRIPT_NAME}'. Script will not be run.")
 
-    except Exception as e:
-        print(f"An unexpected error occurred in main: {e}")
-        traceback.print_exc()
-
-def handle_script(script_name: str, script_url: str) -> bool:
-    if not os.path.exists(script_name):
+def ensure_executable(file_path: str) -> bool:
+    if not os.path.isfile(file_path):
+        log(f"Error: File '{file_path}' does not exist or is not a regular file.")
         return False
 
-    print(f"Found '{os.path.basename(script_name)}'. Checking for updates...")
-    was_successfully_updated = False
-    is_up_to_date_and_skipping_perm_set = False
-
-    if is_file_changed(script_name, script_url):
-        print(f"'{os.path.basename(script_name)}' has changed or an error occurred during check. Attempting to download the new version...")
-        updated_file = download_and_set_permissions(script_url, script_name)
-        if updated_file is not None:
-            file_to_execute = updated_file
-            was_successfully_updated = True
-            is_up_to_date_and_skipping_perm_set = False
-            print(f"Successfully updated '{os.path.basename(script_name)}'.")
-        else:
-            print(f"Failed to update '{os.path.basename(script_name)}'. Will attempt to run the existing local version '{os.path.basename(script_name)}'.")
-            file_to_execute = script_name
-            was_successfully_updated = False
-            is_up_to_date_and_skipping_perm_set = False
-    else:
-        print(f"'{os.path.basename(script_name)}' is up to date.")
-        file_to_execute = script_name
-        was_successfully_updated = False
-        is_up_to_date_and_skipping_perm_set = True
-
-    can_run = False
-
-    if was_successfully_updated:
-        if os.access(file_to_execute, os.X_OK):
-            print(f"Permissions for updated '{os.path.basename(file_to_execute)}' were set during download.")
-            can_run = True
-        else:
-            print(f"Error: Updated file '{os.path.basename(file_to_execute)}' is not executable despite successful update. Cannot run.")
-    elif is_up_to_date_and_skipping_perm_set:
-        print(f"Skipping explicit permission setting for up-to-date file '{os.path.basename(file_to_execute)}'.")
-        if os.access(file_to_execute, os.X_OK):
-            print(f"'{os.path.basename(file_to_execute)}' is already executable.")
-            can_run = True
-        else:
-            print(f"Warning: Up-to-date file '{os.path.basename(file_to_execute)}' is NOT executable. Script will not be run.")
-            can_run = False
-    else:
-        print(f"Attempting to set/verify permissions for '{os.path.basename(file_to_execute)}'...")
-        if set_executable_permission(file_to_execute):
-            if os.access(file_to_execute, os.X_OK):
-                print(f"Permissions set successfully for '{os.path.basename(file_to_execute)}'.")
-                can_run = True
-            else:
-                print("Error: permissions set but file is not executable. Cannot run.")
-        else:
-            print(f"Failed to set executable permission for '{os.path.basename(file_to_execute)}'. Script will not be run.")
-
-    if can_run:
-        print(f"Preparing to run '{os.path.basename(file_to_execute)}' with Auto-Input...")
-        run_script(file_to_execute)
-    else:
-        print(f"Script '{os.path.basename(file_to_execute)}' will not be run due to permission issues.")
-    
-    return True
-
-def is_file_changed(local_file: str, remote_url: str) -> bool:
-    print(f"Comparing local '{os.path.basename(local_file)}' with remote '{remote_url}'...")
-    try:
-        with urllib.request.urlopen(remote_url) as response:
-            remote_content = response.read().decode('utf-8')
-        with open(local_file, 'r', encoding='utf-8') as f:
-            local_content = f.read()
-        
-        changed = remote_content != local_content
-        if changed:
-            print(f"Contents differ for '{os.path.basename(local_file)}'.")
-        else:
-            print(f"Contents are the same for '{os.path.basename(local_file)}'.")
-        return changed
-    except Exception as e:
-        print(f"Error during comparison: {e}. Assuming file changed.")
+    if os.access(file_path, os.X_OK):
         return True
 
-def download_and_set_permissions(script_url_string: str, script_file_name: str) -> str | None:
-    url_parsed = urllib.parse.urlparse(script_url_string)
-    if not url_parsed.scheme or not url_parsed.netloc:
-        print(f"Error: Invalid URL format: {script_url_string}")
-        return None
-
-    print(f"Downloading '{os.path.basename(script_file_name)}' from {script_url_string}...")
     try:
-        download_file(script_url_string, script_file_name)
-        print(f"Download completed for '{os.path.basename(script_file_name)}'.")
-    except Exception as e:
-        print(f"Error downloading '{os.path.basename(script_file_name)}': {e}")
-        traceback.print_exc()
-        return None
-
-    if not set_executable_permission(script_file_name):
-        print("Download succeeded but setting permissions failed.")
-        return None
-    
-    print(f"Successfully downloaded and ensured permissions for '{os.path.basename(script_file_name)}'.")
-    return script_file_name
-
-def set_executable_permission(file_path: str) -> bool:
-    if not os.path.exists(file_path):
-        return False
-    
-    print(f"Setting executable permission on '{os.path.basename(file_path)}'...")
-    try:
-        result = subprocess.run(["chmod", "+x", os.path.abspath(file_path)])
-        return result.returncode == 0
-    except Exception as e:
-        traceback.print_exc()
+        current_mode = os.stat(file_path).st_mode
+        os.chmod(file_path, current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    except OSError as e:
+        log(f"Error: Failed to set executable permission on '{file_path}': {e}")
         return False
 
-def run_script(script_file: str):
-    if not os.access(script_file, os.X_OK):
-        print(f"Cannot run script: '{os.path.basename(script_file)}' is not executable.")
-        return
+    return os.access(file_path, os.X_OK)
 
-    print(f"Running '{os.path.basename(script_file)}' and waiting for it to complete...")
+
+def sync_script(script_name: str, script_url: str) -> Optional[str]:
+    script_abs = os.path.abspath(script_name)
+    base_name = os.path.basename(script_abs)
+    has_local = os.path.isfile(script_abs)
+
+    if has_local:
+        log(f"Found '{base_name}'. Checking for updates...")
+    else:
+        log(f"'{base_name}' not found locally. Downloading...")
+
     try:
-        # Start the process, piping stdin so we can write to it, and merging stderr into stdout
-        process = subprocess.Popen(["bash", os.path.abspath(script_file)],
+        remote_data = fetch_remote_bytes(script_url)
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        if has_local:
+            log(f"Warning: Could not check/download update for '{base_name}': {e}. Falling back to local version.")
+            return script_abs
+        log(f"Error: Failed to download '{base_name}': {e}")
+        return None
+
+    if has_local:
+        try:
+            with open(script_abs, "rb") as f:
+                local_data = f.read()
+        except OSError as e:
+            log(f"Warning: Could not read local '{base_name}': {e}. Overwriting with remote version.")
+            local_data = None
+
+        if local_data == remote_data:
+            log(f"'{base_name}' is up to date.")
+            return script_abs
+
+        log(f"'{base_name}' has changed. Updating...")
+
+    try:
+        atomic_write_executable(script_abs, remote_data)
+        log(f"Successfully saved '{base_name}'.")
+        return script_abs
+    except OSError as e:
+        if has_local:
+            log(f"Warning: Failed to update '{base_name}': {e}. Falling back to local version.")
+            return script_abs
+        log(f"Error: Failed to write '{base_name}': {e}")
+        return None
+
+
+def find_bash() -> Optional[str]:
+    # Prefer /bin/bash to avoid any broken BusyBox symlink earlier in PATH
+    if os.path.isfile("/bin/bash") and os.access("/bin/bash", os.X_OK):
+        return "/bin/bash"
+    return shutil.which("bash")
+
+
+def run_script(script_file: str) -> int:
+    script_abs = os.path.abspath(script_file)
+    base_name = os.path.basename(script_abs)
+
+    if not ensure_executable(script_abs):
+        log(f"Error: '{base_name}' is missing or not executable.")
+        return 1
+
+    bash_cmd = find_bash()
+    if not bash_cmd:
+        log("Error: 'bash' not found on this system.")
+        return 1
+
+    stdin_fd = None
+    if sys.stdin is not None:
+        try:
+            stdin_fd = sys.stdin.fileno()
+        except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
+            stdin_fd = None
+
+    log(f"Running '{base_name}' with Auto-Input...")
+    try:
+        sys.stdout.flush()
+        process = subprocess.Popen(
+            [bash_cmd, script_abs],
             stdin=subprocess.PIPE,
             stdout=sys.stdout,
-            stderr=subprocess.STDOUT
+            stderr=subprocess.STDOUT,
         )
+    except OSError as e:
+        log(f"Error: Failed to start '{base_name}': {e}")
+        return 1
 
-        # Auto-input commands
-        if process.stdin:
-            process.stdin.write(b"1\n")
-            process.stdin.flush()
+    stdin_lock = threading.Lock()
+    stop_event = threading.Event()
+    stdin_broken = False
 
-            process.stdin.write(b"3\n")
-            process.stdin.flush()
-
-            process.stdin.write(b"tmate -F\n")
-            process.stdin.flush()
-
-        # Background thread to forward standard input to the process
-        def forward_stdin():
+    try:
+        # Auto-input commands without delay
+        if process.stdin is not None:
             try:
-                while True:
-                    # Read up to 1024 bytes from standard input
-                    data = os.read(sys.stdin.fileno(), 1024)
-                    if not data:
-                        break
-                    if process.stdin:
-                        process.stdin.write(data)
-                        process.stdin.flush()
-            except Exception:
-                pass # Ignore broken pipes or closed streams
+                for line in AUTO_INPUTS:
+                    process.stdin.write(line)
+                    process.stdin.flush()
+            except (BrokenPipeError, OSError) as e:
+                stdin_broken = True
+                log(f"Warning: Stopped sending auto-input early for '{base_name}': {e}")
 
-        input_thread = threading.Thread(target=forward_stdin, daemon=True)
-        input_thread.start()
+        # Forward interactive stdin to the child in a daemon thread
+        if not stdin_broken and process.stdin is not None and stdin_fd is not None and process.poll() is None:
+            def forward_stdin() -> None:
+                try:
+                    while not stop_event.is_set() and process.poll() is None:
+                        data = os.read(stdin_fd, 1024)
+                        if not data or stop_event.is_set():
+                            break
+                        with stdin_lock:
+                            if process.stdin is None or process.stdin.closed or process.poll() is not None:
+                                break
+                            process.stdin.write(data)
+                            process.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass  # Pipe closed or child exited
+
+            input_thread = threading.Thread(target=forward_stdin, daemon=True)
+            input_thread.start()
 
         exit_code = process.wait()
-        print(f"'{os.path.basename(script_file)}' finished with exit code {exit_code}.")
-
-        if exit_code == 0:
-            print("Script completed successfully. Exiting program...")
-            sys.exit(0)
-
-    except OSError as e:
-        print(f"IOException running script: {e}")
-        traceback.print_exc()
     except KeyboardInterrupt:
-        print("Script execution interrupted.")
-
-def download_file(url: str, destination: str):
-    dest_dir = os.path.dirname(os.path.abspath(destination)) or "."
-    dest_name = os.path.basename(destination)
-    
-    fd, temp_file_path = tempfile.mkstemp(dir=dest_dir, prefix=dest_name, suffix=".tmpdownload")
-    os.close(fd)
-    
-    try:
-        with urllib.request.urlopen(url) as response, open(temp_file_path, 'wb') as out_file:
-            shutil.copyfileobj(response, out_file)
-        os.replace(temp_file_path, destination)
-    except Exception as e:
-        if os.path.exists(temp_file_path):
+        log(f"Interrupted. Stopping '{base_name}'...")
+        if process.poll() is None:
+            process.terminate()
             try:
-                os.remove(temp_file_path)
-            except OSError:
-                pass
-        raise IOError("Failed to download file") from e
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        return 130
     finally:
-        if os.path.exists(temp_file_path):
-            try:
-                os.remove(temp_file_path)
-            except OSError:
-                pass
+        stop_event.set()
+        with stdin_lock:
+            if process.stdin is not None and not process.stdin.closed:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+
+    log(f"'{base_name}' finished with exit code {exit_code}.")
+    return exit_code if exit_code >= 0 else 128 + abs(exit_code)
+
+
+def main() -> int:
+    log("Done (s)! For help, type help")
+
+    script_path = sync_script(NOUR_SCRIPT_NAME, NOUR_URL)
+    if script_path is None:
+        log(f"Script '{NOUR_SCRIPT_NAME}' could not be downloaded and no local copy exists.")
+        return 1
+
+    return run_script(script_path)
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
