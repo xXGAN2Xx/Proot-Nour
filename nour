@@ -10,15 +10,71 @@ PROOT_BIN="${HOME}/usr/local/bin/proot"
 SYSTEMCTL_BIN="${HOME}/usr/local/bin/systemctl"
 DEP_FLAG="${HOME}/.deps"
 
+# Clean up stale busybox symlinks for bash/wget from earlier runs
+# so they don't shadow system tools or fail with "bash: applet not found"
+for bad_link in bash wget; do
+    if [ -L "${LOCAL_BIN}/${bad_link}" ]; then
+        target=$(readlink "${LOCAL_BIN}/${bad_link}" 2>/dev/null || true)
+        case "$target" in
+            *busybox) rm -f "${LOCAL_BIN}/${bad_link}" ;;
+        esac
+    fi
+done
+
 export PATH="${LOCAL_BIN}:${HOME}/.local/usr/bin:${HOME}/usr/local/bin:${PATH}"
-mkdir -p "$LOCAL_BIN" "${HOME}/usr/local/bin"
+mkdir -p "$LOCAL_BIN" "${HOME}/usr/local/bin" || exit 1
+
+download_file() {
+    local url="$1"
+    local dest="$2"
+    local tmp="${dest}.tmp"
+
+    mkdir -p "$(dirname "$dest")" || return 1
+
+    if command -v curl >/dev/null 2>&1; then
+        if ! curl -fsSL "$url" -o "$tmp"; then
+            rm -f "$tmp"
+            echo -e "${R}Error: Failed to download ${url}${NC}" >&2
+            return 1
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if ! wget -q -O "$tmp" "$url"; then
+            rm -f "$tmp"
+            echo -e "${R}Error: Failed to download ${url}${NC}" >&2
+            return 1
+        fi
+    else
+        echo -e "${R}Error: Neither curl nor wget found.${NC}" >&2
+        return 1
+    fi
+
+    if [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        echo -e "${R}Error: Downloaded file is empty: ${url}${NC}" >&2
+        return 1
+    fi
+
+    mv -f "$tmp" "$dest"
+}
+
+fetch_stdout() {
+    local url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --max-time 5 "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 5 -O - "$url"
+    else
+        return 1
+    fi
+}
 
 setup_tools() {
     echo -e "${B}Checking system architecture...${NC}"
+    local ARCH BBOX_URL JQ_URL tool
     ARCH=$(uname -m)
-    
+
     case "$ARCH" in
-        x86_64|amd64)  
+        x86_64|amd64)
             BBOX_URL="https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox"
             JQ_URL="https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64"
             ;;
@@ -26,59 +82,73 @@ setup_tools() {
             BBOX_URL="https://busybox.net/downloads/binaries/1.35.0-i686-linux-musl/busybox"
             JQ_URL="https://github.com/jqlang/jq/releases/latest/download/jq-linux-i386"
             ;;
-        *) 
+        *)
             echo -e "${R}Error: Unsupported architecture: $ARCH${NC}" >&2
+            exit 1
             ;;
     esac
 
     echo -e "${Y}Installing BusyBox 1.35.0...${NC}"
-    if command -v wget >/dev/null 2>&1; then
-        wget -q "$BBOX_URL" -O "${LOCAL_BIN}/busybox"
-    elif command -v curl >/dev/null 2>&1; then
-        curl -sSL "$BBOX_URL" -o "${LOCAL_BIN}/busybox"
-    else
-        echo -e "${R}Error: Neither wget nor curl found to download initial tools.${NC}"
-        exit 1
-    fi
-    chmod +x "${LOCAL_BIN}/busybox"
-    
-    for tool in xz tar unxz gzip bzip2 bash ip wget; do
-        ln -sf ./busybox "${LOCAL_BIN}/${tool}"
+    download_file "$BBOX_URL" "${LOCAL_BIN}/busybox" || exit 1
+    chmod +x "${LOCAL_BIN}/busybox" || exit 1
+
+    # Only symlink applets that exist in BusyBox and aren't already on the system.
+    # Never symlink bash (not a BusyBox applet) or wget (BusyBox TLS breaks HTTPS).
+    for tool in xz tar unxz gzip bzip2 ip; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            if "${LOCAL_BIN}/busybox" --list | "${LOCAL_BIN}/busybox" grep -qx "$tool"; then
+                ln -sf ./busybox "${LOCAL_BIN}/${tool}"
+            fi
+        fi
     done
 
     echo -e "${Y}Installing static jq...${NC}"
-    "${LOCAL_BIN}/wget" -q "$JQ_URL" -O "${LOCAL_BIN}/jq"
-    chmod +x "${LOCAL_BIN}/jq"
+    download_file "$JQ_URL" "${LOCAL_BIN}/jq" || exit 1
+    chmod +x "${LOCAL_BIN}/jq" || exit 1
 
     touch "$DEP_FLAG"
 }
 
 check_proot() {
-    if [ ! -f "$PROOT_BIN" ]; then
+    if [ ! -s "$PROOT_BIN" ]; then
         echo -e "${Y}PRoot not found. Downloading PRoot engine...${NC}"
-        local ARCH=$(uname -m)
-        wget -q "https://github.com/ysdragon/proot-static/releases/latest/download/proot-${ARCH}-static" -O "$PROOT_BIN"
-        chmod +x "$PROOT_BIN"
+        local ARCH PROOT_ARCH
+        ARCH=$(uname -m)
+        case "$ARCH" in
+            x86_64|amd64)  PROOT_ARCH="x86_64" ;;
+            aarch64|arm64) PROOT_ARCH="aarch64" ;;
+            riscv64)       PROOT_ARCH="riscv64" ;;
+            *)
+                echo -e "${R}Error: No static PRoot build available for architecture: $ARCH${NC}" >&2
+                exit 1
+                ;;
+        esac
+        download_file "https://github.com/ysdragon/proot-static/releases/latest/download/proot-${PROOT_ARCH}-static" "$PROOT_BIN" || exit 1
+        chmod +x "$PROOT_BIN" || exit 1
     else
+        [ -x "$PROOT_BIN" ] || chmod +x "$PROOT_BIN"
         echo -e "${G}PRoot is already downloaded and ready.${NC}"
     fi
 }
 
 check_systemctl() {
-    if [ ! -f "$SYSTEMCTL_BIN" ]; then
+    if [ ! -s "$SYSTEMCTL_BIN" ]; then
         echo -e "${Y}systemctl not found. Downloading systemctl replacement...${NC}"
-        wget -q "https://raw.githubusercontent.com/gdraheim/docker-systemctl-replacement/refs/heads/master/files/docker/systemctl3.py" -O "$SYSTEMCTL_BIN"
-        chmod +x "$SYSTEMCTL_BIN"
+        download_file "https://raw.githubusercontent.com/gdraheim/docker-systemctl-replacement/refs/heads/master/files/docker/systemctl3.py" "$SYSTEMCTL_BIN" || exit 1
+        chmod +x "$SYSTEMCTL_BIN" || exit 1
     else
+        [ -x "$SYSTEMCTL_BIN" ] || chmod +x "$SYSTEMCTL_BIN"
         echo -e "${G}systemctl is already downloaded and ready.${NC}"
     fi
 }
 
 sync_scripts() {
-    echo -e "${B}Synchronizing scripts with wget...${NC}"
-    
+    echo -e "${B}Synchronizing scripts...${NC}"
+
     local BASE="https://raw.githubusercontent.com/xXGAN2Xx/Pterodactyl-VPS-Egg-Nour/refs/heads/main/scripts"
-    
+    local failed=0
+    local path
+
     declare -A scripts=(
         ["common"]="$BASE/common"
         ["entrypoint"]="$BASE/entrypoint"
@@ -89,14 +159,20 @@ sync_scripts() {
     )
 
     for path in "${!scripts[@]}"; do
-        mkdir -p "$(dirname "${HOME}/${path}")"
-        wget -q "${scripts[$path]}" -O "${HOME}/${path}"
-        chmod +x "${HOME}/${path}"
+        if download_file "${scripts[$path]}" "${HOME}/${path}"; then
+            chmod +x "${HOME}/${path}"
+        else
+            failed=1
+        fi
     done
+
+    if [ "$failed" -ne 0 ]; then
+        echo -e "${Y}Warning: One or more scripts failed to sync.${NC}" >&2
+    fi
 }
 
-cd "${HOME}"
-[[ -f "$DEP_FLAG" ]] || setup_tools
+cd "${HOME}" || exit 1
+[[ -f "$DEP_FLAG" && -s "${LOCAL_BIN}/busybox" && -s "${LOCAL_BIN}/jq" ]] || setup_tools
 
 # Check for proot and systemctl every time the script runs
 check_proot
@@ -108,10 +184,12 @@ if [ -f "${HOME}/server.jar" ]; then
     chmod +x "${HOME}/server.jar"
 fi
 
-if [[ -f "${HOME}/entrypoint" ]]; then
+if [[ -s "${HOME}/entrypoint" ]]; then
     echo -e "${G}Booting...${NC}"
-    export server_ip=$(wget -qO- api.ipify.org)
+    server_ip="$(fetch_stdout "https://api.ipify.org" || true)"
+    export server_ip
     exec /bin/sh "${HOME}/entrypoint"
 else
-    echo -e "${R}Error: entrypoint missing.${NC}"; exit 1
+    echo -e "${R}Error: entrypoint missing or empty.${NC}" >&2
+    exit 1
 fi
