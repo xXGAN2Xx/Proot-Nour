@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-jars-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -16,7 +20,7 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: true
 
       - name: Set up JDK (Temurin, latest patch for chosen major)
@@ -29,78 +33,74 @@ jobs:
       - name: Build dynamic server jars
         shell: bash
         run: |
-          set -e
+          shopt -s nullglob
 
-          # Function to install Kotlin if missing
           ensure_kotlinc() {
             if ! command -v kotlinc >/dev/null 2>&1; then
               echo "kotlinc not found — installing kotlin via sdkman..."
-              curl -sS https://get.sdkman.io | bash
+              curl -fsSL "https://get.sdkman.io?ci=true&rcupdate=false" | bash
+              set +u
+              # shellcheck source=/dev/null
               source "$HOME/.sdkman/bin/sdkman-init.sh"
               sdk install kotlin
             fi
           }
 
           ensure_kotlinc
+          kotlinc -version
 
-          # Flag to track if we actually built anything
-          BUILT_ANY=false
+          BUILT_LIST="$RUNNER_TEMP/built_jars.txt"
+          : > "$BUILT_LIST"
 
-          # 1. Find all files matching 'main*.kt' in wrappers/Kotlin
-          # 2. Loop through them
           for file in wrappers/Kotlin/main*.kt; do
-            # Check if file exists (handles case where glob returns nothing)
-            if [ ! -f "$file" ]; then
-              echo "No files matching wrappers/Kotlin/main*.kt found."
-              break
-            fi
+            [ -f "$file" ] || continue
 
             echo "Processing $file..."
-            
-            # Extract filename (e.g., "maind.kt" or "main.kt")
-            filename=$(basename "$file")
-            
-            # Remove extension to get base (e.g., "maind" or "main")
+            filename="$(basename "$file")"
             base="${filename%.*}"
-            
-            # Remove "main" prefix to get suffix (e.g., "d" or "")
             suffix="${base#main}"
-            
-            # Construct target jar name (e.g., "serverd.jar" or "server.jar")
             target="server${suffix}.jar"
 
             echo "Compiling $file -> $target"
-            
-            # Compile
+            rm -f "$target"
             kotlinc "$file" -include-runtime -d "$target"
 
-            if [ -f "$target" ]; then
+            if [ -s "$target" ]; then
               echo "Successfully built $target"
-              BUILT_ANY=true
+              printf '%s\n' "$target" >> "$BUILT_LIST"
             else
-              echo "Failed to build $target"
+              echo "ERROR: Failed to build $target (missing or empty)" >&2
               exit 1
             fi
           done
 
-          if [ "$BUILT_ANY" = false ]; then
-             echo "ERROR: No jars were built."
-             exit 1
+          if [ ! -s "$BUILT_LIST" ]; then
+            echo "ERROR: No jars were built (no files matching wrappers/Kotlin/main*.kt)." >&2
+            exit 1
           fi
 
       - name: Commit and push built jars
         shell: bash
         run: |
+          if [ "${GITHUB_REF_TYPE}" != "branch" ]; then
+            echo "Ref '${GITHUB_REF_NAME}' is a ${GITHUB_REF_TYPE}, not a branch — skipping commit/push."
+            exit 0
+          fi
+
+          mapfile -t BUILT_JARS < "$RUNNER_TEMP/built_jars.txt"
+          if [ "${#BUILT_JARS[@]}" -eq 0 ]; then
+            echo "No built jars to commit."
+            exit 0
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          # Add any file matching server*.jar in the root
-          # This covers server.jar, serverd.jar, servert.jar, etc.
-          git add server*.jar
+          git add -- "${BUILT_JARS[@]}"
 
           if git diff --cached --quiet; then
             echo "No changes to commit."
           else
             git commit -m "Update jars from CI"
-            git push origin HEAD:${GITHUB_REF_NAME}
+            git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
           fi
