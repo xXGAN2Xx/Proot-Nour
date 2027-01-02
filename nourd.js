@@ -10,7 +10,7 @@ const fsp = fs.promises;
 
 const NOUR_SCRIPT_NAME = "nour";
 const NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour";
-const AUTO_INPUTS = ["1\n", "3\n", "tmate -F\n"];
+const AUTO_INPUTS = ["1\n", "3\n"];
 const REQUEST_TIMEOUT_MS = 30000;
 const MAX_REDIRECTS = 5;
 
