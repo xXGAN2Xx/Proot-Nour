@@ -84,8 +84,8 @@ sync_scripts() {
         ["entrypoint"]="$BASE/entrypoint"
         ["install"]="$BASE/install"
         ["run"]="$BASE/run"
-        ["autorun"]="$BASE/autorun"
         ["vnc_install"]="$BASE/vnc/install"
+        ["autorun"]="https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/autorun"
     )
 
     for path in "${!scripts[@]}"; do
