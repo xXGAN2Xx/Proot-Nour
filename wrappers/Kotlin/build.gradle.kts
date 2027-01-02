@@ -1,8 +1,8 @@
-import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
-    kotlin("jvm") version "1.8.20"
-    id("com.github.johnrengelman.shadow") version "8.1.1"
+    kotlin("jvm") version "2.5.0"
+    id("com.gradleup.shadow") version "9.6.1"
     application
 }
 
@@ -10,25 +10,27 @@ repositories {
     mavenCentral()
 }
 
-dependencies {
-    implementation("org.jetbrains.kotlin:kotlin-stdlib")
-}
-
-tasks.withType<KotlinCompile> {
-    kotlinOptions.jvmTarget = "1.8"
-}
-
-tasks.withType<JavaCompile> {
-    sourceCompatibility = "1.8"
-    targetCompatibility = "1.8"
-}
-
-tasks.shadowJar {
-    dependencies {
-        include(dependency("org.jetbrains.kotlin:kotlin-stdlib"))
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_1_8)
+        freeCompilerArgs.add("-Xjdk-release=1.8")
     }
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    options.release.set(8)
 }
 
 application {
     mainClass.set("MainKt")
+}
+
+tasks.shadowJar {
+    // Outputs build/libs/PteroVM-1.0.0-all.jar containing kotlin-stdlib and transitive deps.
+    // To omit the "-all" suffix instead, set archiveClassifier.set("") and tasks.jar { archiveClassifier.set("thin") }.
+    archiveClassifier.set("all")
+}
+
+tasks.build {
+    dependsOn(tasks.shadowJar)
 }
