@@ -10,6 +10,7 @@ const fsp = fs.promises;
 
 const NOUR_SCRIPT_NAME = "nour";
 const NOUR_URL = "https://raw.githubusercontent.com/xXGAN2Xx/Proot-Nour/refs/heads/main/nour";
+const AUTO_INPUTS = ["1\n", "3\n"];
 const REQUEST_TIMEOUT_MS = 30000;
 const MAX_REDIRECTS = 5;
 
@@ -38,7 +39,12 @@ function fetchRemoteBuffer(urlString, redirectsLeft = MAX_REDIRECTS) {
                     if (redirectsLeft <= 0) {
                         return reject(new Error(`Too many redirects while fetching ${urlString}`));
                     }
-                    const nextUrl = new URL(res.headers.location, parsedUrl.href).href;
+                    let nextUrl;
+                    try {
+                        nextUrl = new URL(res.headers.location, parsedUrl.href).href;
+                    } catch (err) {
+                        return reject(new Error(`Invalid redirect URL '${res.headers.location}'`));
+                    }
                     return fetchRemoteBuffer(nextUrl, redirectsLeft - 1).then(resolve, reject);
                 }
 
@@ -207,14 +213,48 @@ async function runScript(scriptFile) {
 
     return new Promise((resolve) => {
         let settled = false;
+        const child = spawn(bashCmd, [scriptAbs], { stdio: ["pipe", "inherit", "inherit"] });
+
+        const cleanupStdin = () => {
+            if (child.stdin) {
+                if (process.stdin && !process.stdin.destroyed) {
+                    process.stdin.unpipe(child.stdin);
+                    process.stdin.pause();
+                }
+                if (!child.stdin.destroyed) {
+                    child.stdin.destroy();
+                }
+            }
+        };
+
         const finish = (code) => {
             if (!settled) {
                 settled = true;
+                cleanupStdin();
                 resolve(code);
             }
         };
 
-        const child = spawn(bashCmd, [scriptAbs], { stdio: "inherit" });
+        if (child.stdin) {
+            // Prevent uncaught EPIPE crashes if the child exits before reading stdin
+            child.stdin.on("error", (err) => {
+                if (err.code !== "EPIPE" && err.code !== "ERR_STREAM_DESTROYED") {
+                    console.log(`Warning: stdin error for '${baseName}': ${err.message}`);
+                }
+            });
+
+            // Auto-type inputs without delay
+            for (const line of AUTO_INPUTS) {
+                if (!child.stdin.destroyed) {
+                    child.stdin.write(line);
+                }
+            }
+
+            // Forward console input afterward without sending EOF if parent stdin ends
+            if (process.stdin && !process.stdin.destroyed) {
+                process.stdin.pipe(child.stdin, { end: false });
+            }
+        }
 
         child.once("error", (err) => {
             console.log(`Error: Failed to execute '${baseName}': ${err.message}`);
